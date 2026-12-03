@@ -1,2 +1,5 @@
 flask
-splusthon
+telethon
+psutil
+gunicorn
+
