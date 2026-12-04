@@ -565,7 +565,7 @@ def get_acc_client(acc_key):
     return c_info.get("client") if c_info else None
 
 
-def run_async(coro, timeout=15):
+def run_async(coro, timeout=18):
     if bot_loop and not bot_loop.is_closed():
         try:
             fut = asyncio.run_coroutine_threadsafe(coro, bot_loop)
@@ -689,9 +689,15 @@ async def connect_single_account(acc_obj, force_new=False):
 
         for attempt in range(2):
             try:
-                c = TelegramClient(StringSession(sess), API_ID, API_HASH)
+                c = TelegramClient(
+                    StringSession(sess),
+                    API_ID,
+                    API_HASH,
+                    connection_retries=3,
+                    retry_delay=1,
+                )
                 t0 = time.perf_counter()
-                await asyncio.wait_for(c.connect(), timeout=10)
+                await asyncio.wait_for(c.connect(), timeout=12)
                 if sess:
                     if not await asyncio.wait_for(c.is_user_authorized(), timeout=6):
                         mark_account_kicked(acc_key, "نشست تلگرام منقضی یا لغو شده است")
@@ -740,18 +746,19 @@ async def ensure_accounts_connected():
 async def do_send_code(raw_phone):
     global active_acc_key
     phone = normalize_phone(raw_phone)
-    if not phone:
-        msg = "شماره تلفن تلگرام معتبر نیست."
+    if not phone or len(re.sub(r"\D", "", phone)) < 7:
+        msg = "شماره تلفن تلگرام معتبر نیست (مثال: +98912...)."
         state["auth_msg"] = msg
+        push_server_log("AUTH", msg)
         return {"ok": False, "msg": msg}
 
-    acc_key = norm_acc_key(phone) or f"acc_{len(accounts)+1}"
+    acc_key = norm_acc_key(phone) or f"acc_{len(accounts) + 1}"
     active_acc_key = acc_key
     state["phone"] = phone
     state["need_2fa"] = False
     state["kicked_out"] = False
-    state["auth_msg"] = f"در حال ارسال کد ورود تلگرام به {phone}..."
-    push_server_log("AUTH", f"درخواست کد تلگرام برای {phone}")
+    state["auth_msg"] = f"در حال اتصال به تلگرام و ارسال کد به {phone}..."
+    push_server_log("AUTH", f"شروع ارسال کد به {phone}")
 
     if not any(a.get("key") == acc_key for a in accounts):
         accounts.append({
@@ -772,39 +779,66 @@ async def do_send_code(raw_phone):
     if not TelegramClient or not StringSession:
         msg = "کتابخانه telethon روی سرور نصب نیست."
         state["auth_msg"] = msg
-        return {"ok": False, "msg": msg}
-
-    try:
-        prev = clients_by_acc.get(acc_key, {}).get("client")
-        if prev is not None:
-            try:
-                await asyncio.wait_for(prev.disconnect(), timeout=3)
-            except Exception:
-                pass
-
-        c = TelegramClient(StringSession(), API_ID, API_HASH)
-        clients_by_acc[acc_key] = {"client": c, "ready": False}
-        await asyncio.wait_for(c.connect(), timeout=12)
-        sent = await asyncio.wait_for(c.send_code_request(phone), timeout=12)
-
-        pending_auth_by_acc[acc_key] = {
-            "phone": phone,
-            "phone_code_hash": sent.phone_code_hash,
-        }
-        msg = f"کد احراز هویت به چت Telegram اکانت {phone} ارسال شد؛ کد را وارد کنید."
-        state["auth_msg"] = msg
-        push_server_log("AUTH", f"کد ورود تلگرام برای {phone} ارسال شد")
-        return {"ok": True, "msg": msg, "phone": phone}
-    except FloodWaitError as fw:
-        msg = f"تلگرام محدودیت زمانی {fw.seconds} ثانیه‌ای گذاشته است."
-        state["auth_msg"] = msg
         push_server_log("ERR", msg)
         return {"ok": False, "msg": msg}
-    except Exception as e:
-        msg = f"خطا در ارسال کد تلگرام: {e}"
-        state["auth_msg"] = msg
-        push_server_log("ERR", f"خطا در ارسال کد {phone}: {e}")
-        return {"ok": False, "msg": msg}
+
+    lock = get_conn_lock(acc_key)
+    async with lock:
+        c = None
+        try:
+            prev_info = clients_by_acc.get(acc_key)
+            if prev_info and prev_info.get("client") is not None:
+                try:
+                    await asyncio.wait_for(prev_info["client"].disconnect(), timeout=3)
+                except Exception:
+                    pass
+
+            c = TelegramClient(
+                StringSession(),
+                API_ID,
+                API_HASH,
+                connection_retries=3,
+                retry_delay=1,
+            )
+            await asyncio.wait_for(c.connect(), timeout=15)
+            if not c.is_connected():
+                raise RuntimeError("اتصال سوکت به سرورهای تلگرام برقرار نشد.")
+
+            sent = await asyncio.wait_for(c.send_code_request(phone), timeout=15)
+            clients_by_acc[acc_key] = {"client": c, "ready": False}
+            pending_auth_by_acc[acc_key] = {
+                "phone": phone,
+                "phone_code_hash": sent.phone_code_hash,
+            }
+
+            delivery_type = getattr(getattr(sent, "type", None), "__class__", type(None)).__name__
+            msg = f"کد تایید به اکانت {phone} در تلگرام ارسال شد ({delivery_type}). کد را وارد کنید."
+            state["auth_msg"] = msg
+            push_server_log("AUTH", f"کد برای {phone} ارسال شد | نوع: {delivery_type}")
+            return {"ok": True, "msg": msg, "phone": phone}
+
+        except FloodWaitError as fw:
+            msg = f"تلگرام برای این شماره محدودیت {fw.seconds} ثانیه‌ای اعمال کرده است."
+            state["auth_msg"] = msg
+            push_server_log("ERR", msg)
+            if c is not None:
+                try:
+                    await c.disconnect()
+                except Exception:
+                    pass
+            return {"ok": False, "msg": msg}
+
+        except Exception as e:
+            err_detail = f"{type(e).__name__}: {e}"
+            msg = f"عدم ارسال کد به تلگرام ({err_detail})"
+            state["auth_msg"] = msg
+            push_server_log("ERR", f"ارسال کد برای {phone} ناموفق بود -> {err_detail}")
+            if c is not None:
+                try:
+                    await c.disconnect()
+                except Exception:
+                    pass
+            return {"ok": False, "msg": msg}
 
 
 async def do_verify_code(code, password=""):
@@ -828,14 +862,14 @@ async def do_verify_code(code, password=""):
             if code:
                 await asyncio.wait_for(
                     c.sign_in(phone=phone, code=code, phone_code_hash=phone_code_hash),
-                    timeout=12,
+                    timeout=14,
                 )
             elif password:
-                await asyncio.wait_for(c.sign_in(password=password), timeout=12)
+                await asyncio.wait_for(c.sign_in(password=password), timeout=14)
         except SessionPasswordNeededError:
             state["need_2fa"] = True
             if password:
-                await asyncio.wait_for(c.sign_in(password=password), timeout=12)
+                await asyncio.wait_for(c.sign_in(password=password), timeout=14)
             else:
                 msg = "این اکانت رمز دومرحله‌ای (2FA) دارد؛ رمز را وارد کنید."
                 state["auth_msg"] = msg
@@ -892,7 +926,7 @@ async def do_verify_code(code, password=""):
         asyncio.create_task(refresh_groups(acc_key, force_alive=False))
         return {"ok": True, "msg": msg}
     except Exception as e:
-        msg = f"خطا در تأیید ورود: {e}"
+        msg = f"خطا در تأیید ورود: {type(e).__name__}: {e}"
         state["auth_msg"] = msg
         push_server_log("ERR", f"خطا در تایید ورود {phone}: {e}")
         return {"ok": False, "msg": msg}
@@ -1260,7 +1294,7 @@ def api_send_phone():
     phone = (request.args.get("phone") or "").strip()
     if not phone:
         return jsonify({"ok": False, "msg": "شماره تلفن را وارد کنید."})
-    res = run_async(do_send_code(phone), timeout=16)
+    res = run_async(do_send_code(phone), timeout=18)
     if not isinstance(res, dict):
         res = {"ok": False, "msg": "پاسخ نامعتبر از سرور"}
     return jsonify({
@@ -1277,7 +1311,7 @@ def api_verify_code():
     password = (request.args.get("password") or "").strip()
     if not code and not password:
         return jsonify({"ok": False, "msg": "کد یا رمز عبور را وارد کنید."})
-    res = run_async(do_verify_code(code, password=password), timeout=16)
+    res = run_async(do_verify_code(code, password=password), timeout=18)
     if not isinstance(res, dict):
         res = {"ok": False, "msg": "پاسخ نامعتبر از سرور"}
     return jsonify({
