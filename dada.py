@@ -193,6 +193,17 @@ def norm_acc_key(val):
     return s
 
 
+def normalize_phone(raw_phone):
+    p = str(raw_phone or "").strip().replace(" ", "").replace("-", "")
+    if p.startswith("00"):
+        p = "+" + p[2:]
+    elif p.startswith("09") and len(p) == 11:
+        p = "+98" + p[1:]
+    elif p and not p.startswith("+") and p.isdigit():
+        p = "+" + p
+    return p
+
+
 def get_active_account():
     global active_acc_key
     if active_acc_key:
@@ -430,6 +441,8 @@ def parse_tg_target(raw):
             parts = [p for p in parsed.path.split("/") if p]
             if not parts:
                 return ""
+            if parts[0] == "s" and len(parts) >= 2:
+                parts = parts[1:]
             if parts[0].startswith("+") or parts[0] == "joinchat":
                 return url
             if parts[0] == "c" and len(parts) >= 2 and parts[1].isdigit():
@@ -448,6 +461,8 @@ def parse_tg_link(link_raw):
     try:
         parsed = urlparse(url)
         parts = [p for p in parsed.path.split("/") if p]
+        if parts and parts[0] == "s":
+            parts = parts[1:]
         if len(parts) >= 3 and parts[0] == "c" and parts[1].isdigit() and parts[2].isdigit():
             return int(f"-100{parts[1]}"), int(parts[2]), s
         if len(parts) >= 2 and parts[-1].isdigit():
@@ -469,17 +484,47 @@ def parse_tg_invite_link(link_raw):
         parts = [p for p in parsed.path.split("/") if p]
         if not parts:
             return "", ""
+        if parts[0] == "s" and len(parts) >= 2:
+            parts = parts[1:]
         if parts[0].startswith("+"):
             return "hash", parts[0][1:].strip()
         if parts[0] == "joinchat" and len(parts) >= 2:
             return "hash", parts[1].strip()
-        if parts[0] not in ("c", "s", "addstickers", "proxy", "socks"):
+        if parts[0] not in ("c", "addstickers", "proxy", "socks"):
             return "username", parts[0].lstrip("@").strip()
     except Exception:
         pass
     if re.fullmatch(r"[A-Za-z0-9_]{4,64}", s):
         return "username", s
     return "", ""
+
+
+def extract_message_content(msg_obj):
+    if not msg_obj:
+        return ""
+    txt = (getattr(msg_obj, "message", None) or getattr(msg_obj, "text", None) or "").strip()
+    if txt:
+        return txt
+    media = getattr(msg_obj, "media", None)
+    if media is not None:
+        if getattr(msg_obj, "photo", None):
+            return "[عکس]"
+        if getattr(msg_obj, "video", None):
+            return "[ویدیو]"
+        if getattr(msg_obj, "voice", None):
+            return "[پیام صوتی]"
+        if getattr(msg_obj, "audio", None):
+            return "[فایل صوتی]"
+        if getattr(msg_obj, "sticker", None):
+            emoji = getattr(msg_obj, "file", None)
+            em = getattr(emoji, "emoji", "") if emoji else ""
+            return f"[استیکر {em}]".strip()
+        if getattr(msg_obj, "document", None):
+            fname = getattr(msg_obj, "file", None)
+            name = getattr(fname, "name", "") if fname else ""
+            return f"[فایل: {name}]" if name else "[فایل]"
+        return "[رسانه / محتوای غیرمتنی]"
+    return ""
 
 
 def is_kicked_error(err):
@@ -520,20 +565,23 @@ def get_acc_client(acc_key):
     return c_info.get("client") if c_info else None
 
 
-def run_async(coro):
+def run_async(coro, timeout=15):
+    if bot_loop and not bot_loop.is_closed():
+        try:
+            fut = asyncio.run_coroutine_threadsafe(coro, bot_loop)
+            return fut.result(timeout=timeout)
+        except Exception as e:
+            return {"ok": False, "msg": f"خطای اجرای سرور: {e}"}
+    return {"ok": False, "msg": "حلقه سرور هنوز آماده نیست."}
+
+
+def schedule_bg(coro):
     if bot_loop and not bot_loop.is_closed():
         try:
             return asyncio.run_coroutine_threadsafe(coro, bot_loop)
         except Exception:
             return None
     return None
-
-
-def schedule_bg(coro):
-    try:
-        return run_async(coro)
-    except Exception:
-        return None
 
 
 def pick_next_job_text(job):
@@ -586,7 +634,7 @@ async def refresh_groups(acc_key="", force_alive=True, kind="all"):
                 return [x for x in existing if x.get("kind") == "private"]
             return existing
 
-        dialogs = await asyncio.wait_for(c.get_dialogs(limit=150), timeout=7)
+        dialogs = await asyncio.wait_for(c.get_dialogs(limit=150), timeout=8)
         items = []
         seen = set()
         for d in dialogs:
@@ -643,12 +691,12 @@ async def connect_single_account(acc_obj, force_new=False):
             try:
                 c = TelegramClient(StringSession(sess), API_ID, API_HASH)
                 t0 = time.perf_counter()
-                await asyncio.wait_for(c.connect(), timeout=9)
+                await asyncio.wait_for(c.connect(), timeout=10)
                 if sess:
-                    if not await asyncio.wait_for(c.is_user_authorized(), timeout=5):
+                    if not await asyncio.wait_for(c.is_user_authorized(), timeout=6):
                         mark_account_kicked(acc_key, "نشست تلگرام منقضی یا لغو شده است")
                         return False
-                    me = await asyncio.wait_for(c.get_me(), timeout=5)
+                    me = await asyncio.wait_for(c.get_me(), timeout=6)
                     if me:
                         full_name = f"{me.first_name or ''} {me.last_name or ''}".strip() or acc_obj.get("phone") or acc_key
                         acc_obj["name"] = full_name
@@ -689,17 +737,20 @@ async def ensure_accounts_connected():
             await connect_single_account(a)
 
 
-async def do_send_code(phone):
+async def do_send_code(raw_phone):
     global active_acc_key
-    phone = str(phone or "").strip()
-    if phone and not phone.startswith("+") and phone.startswith("09"):
-        phone = "+98" + phone[1:]
+    phone = normalize_phone(raw_phone)
+    if not phone:
+        msg = "شماره تلفن تلگرام معتبر نیست."
+        state["auth_msg"] = msg
+        return {"ok": False, "msg": msg}
+
     acc_key = norm_acc_key(phone) or f"acc_{len(accounts)+1}"
     active_acc_key = acc_key
     state["phone"] = phone
     state["need_2fa"] = False
     state["kicked_out"] = False
-    state["auth_msg"] = "در حال ارسال کد تایید تلگرام از سرور..."
+    state["auth_msg"] = f"در حال ارسال کد ورود تلگرام به {phone}..."
     push_server_log("AUTH", f"درخواست کد تلگرام برای {phone}")
 
     if not any(a.get("key") == acc_key for a in accounts):
@@ -719,8 +770,9 @@ async def do_send_code(phone):
                 a["kicked"] = False
 
     if not TelegramClient or not StringSession:
-        state["auth_msg"] = "کتابخانه telethon روی سرور نصب نیست."
-        return
+        msg = "کتابخانه telethon روی سرور نصب نیست."
+        state["auth_msg"] = msg
+        return {"ok": False, "msg": msg}
 
     try:
         prev = clients_by_acc.get(acc_key, {}).get("client")
@@ -732,18 +784,27 @@ async def do_send_code(phone):
 
         c = TelegramClient(StringSession(), API_ID, API_HASH)
         clients_by_acc[acc_key] = {"client": c, "ready": False}
-        await asyncio.wait_for(c.connect(), timeout=10)
-        sent = await asyncio.wait_for(c.send_code_request(phone), timeout=10)
+        await asyncio.wait_for(c.connect(), timeout=12)
+        sent = await asyncio.wait_for(c.send_code_request(phone), timeout=12)
 
         pending_auth_by_acc[acc_key] = {
             "phone": phone,
             "phone_code_hash": sent.phone_code_hash,
         }
-        state["auth_msg"] = f"کد تلگرام به {phone} ارسال شد؛ کد را وارد کنید."
-        push_server_log("AUTH", f"کد تایید تلگرام برای {phone} ارسال شد")
+        msg = f"کد احراز هویت به چت Telegram اکانت {phone} ارسال شد؛ کد را وارد کنید."
+        state["auth_msg"] = msg
+        push_server_log("AUTH", f"کد ورود تلگرام برای {phone} ارسال شد")
+        return {"ok": True, "msg": msg, "phone": phone}
+    except FloodWaitError as fw:
+        msg = f"تلگرام محدودیت زمانی {fw.seconds} ثانیه‌ای گذاشته است."
+        state["auth_msg"] = msg
+        push_server_log("ERR", msg)
+        return {"ok": False, "msg": msg}
     except Exception as e:
-        state["auth_msg"] = f"خطا در ارسال کد: {e}"
+        msg = f"خطا در ارسال کد تلگرام: {e}"
+        state["auth_msg"] = msg
         push_server_log("ERR", f"خطا در ارسال کد {phone}: {e}")
+        return {"ok": False, "msg": msg}
 
 
 async def do_verify_code(code, password=""):
@@ -752,30 +813,33 @@ async def do_verify_code(code, password=""):
     password = str(password or "").strip()
     acc_key = active_acc_key or norm_acc_key(state.get("phone"))
     pend = pending_auth_by_acc.get(acc_key) or {}
-    phone = pend.get("phone") or state.get("phone", "").strip()
+    phone = pend.get("phone") or normalize_phone(state.get("phone", ""))
     phone_code_hash = pend.get("phone_code_hash")
-    state["auth_msg"] = "در حال تأیید ورود در تلگرام..."
+    state["auth_msg"] = "در حال تأیید کد در تلگرام..."
 
     try:
         c = get_acc_client(acc_key)
         if not c:
-            raise RuntimeError("ابتدا شماره را وارد کرده و ارسال کد را بزنید.")
+            msg = "ابتدا شماره را وارد کرده و ارسال کد را بزنید."
+            state["auth_msg"] = msg
+            return {"ok": False, "msg": msg}
 
         try:
             if code:
                 await asyncio.wait_for(
                     c.sign_in(phone=phone, code=code, phone_code_hash=phone_code_hash),
-                    timeout=10,
+                    timeout=12,
                 )
             elif password:
-                await asyncio.wait_for(c.sign_in(password=password), timeout=10)
+                await asyncio.wait_for(c.sign_in(password=password), timeout=12)
         except SessionPasswordNeededError:
             state["need_2fa"] = True
             if password:
-                await asyncio.wait_for(c.sign_in(password=password), timeout=10)
+                await asyncio.wait_for(c.sign_in(password=password), timeout=12)
             else:
-                state["auth_msg"] = "این اکانت رمز دومرحله‌ای دارد؛ رمز عبور را وارد کنید."
-                return
+                msg = "این اکانت رمز دومرحله‌ای (2FA) دارد؛ رمز را وارد کنید."
+                state["auth_msg"] = msg
+                return {"ok": True, "need_2fa": True, "msg": msg}
 
         sess = c.session.save()
         clients_by_acc[acc_key] = {"client": c, "ready": True}
@@ -785,7 +849,7 @@ async def do_verify_code(code, password=""):
         name = phone
         avatar_url = ""
         try:
-            me = await asyncio.wait_for(c.get_me(), timeout=5)
+            me = await asyncio.wait_for(c.get_me(), timeout=6)
             if me:
                 full_n = f"{me.first_name or ''} {me.last_name or ''}".strip()
                 if full_n:
@@ -822,18 +886,22 @@ async def do_verify_code(code, password=""):
         state["kicked_out"] = False
         state["tg_connected"] = True
         state["healer_status"] = "متصل مستقل روی سرور"
-        state["auth_msg"] = f"اکانت {name} به سرور متصل شد."
+        msg = f"اکانت {name} به سرور متصل شد."
+        state["auth_msg"] = msg
         push_server_log("AUTH", f"اکانت تلگرام {name} ({phone}) متصل شد")
         asyncio.create_task(refresh_groups(acc_key, force_alive=False))
+        return {"ok": True, "msg": msg}
     except Exception as e:
-        state["auth_msg"] = f"خطا در تأیید ورود: {e}"
+        msg = f"خطا در تأیید ورود: {e}"
+        state["auth_msg"] = msg
         push_server_log("ERR", f"خطا در تایید ورود {phone}: {e}")
+        return {"ok": False, "msg": msg}
 
 
 async def read_tg_message_from_link(acc_key, link_raw):
     chat_ref, msg_id, clean_link = parse_tg_link(link_raw)
     if not chat_ref or msg_id <= 0:
-        return {"ok": False, "msg": "فرمت لینک پیام تلگرام معتبر نیست (مثال: https://t.me/channel/123)"}
+        return {"ok": False, "msg": "لینک پیام تلگرام معتبر نیست (مثال: https://t.me/channel/123 یا https://t.me/c/123456/123)"}
 
     if not is_acc_ready(acc_key):
         acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
@@ -845,33 +913,35 @@ async def read_tg_message_from_link(acc_key, link_raw):
         return {"ok": False, "msg": "اکانت فعال متصل نیست."}
 
     try:
-        entity = await asyncio.wait_for(c.get_entity(chat_ref), timeout=6)
+        entity = await asyncio.wait_for(c.get_entity(chat_ref), timeout=8)
         title = getattr(entity, "title", None) or getattr(entity, "first_name", None) or str(chat_ref)
         chat_id_str = str(getattr(entity, "id", chat_ref))
         if getattr(entity, "broadcast", False) or getattr(entity, "megagroup", False):
             if not chat_id_str.startswith("-100"):
                 chat_id_str = f"-100{chat_id_str}"
 
-        msg_obj = await asyncio.wait_for(c.get_messages(entity, ids=int(msg_id)), timeout=6)
-        found_text = (getattr(msg_obj, "message", None) or getattr(msg_obj, "text", None) or "").strip()
+        msg_obj = await asyncio.wait_for(c.get_messages(entity, ids=int(msg_id)), timeout=8)
+        if msg_obj is None:
+            return {"ok": False, "msg": f"پیام #{msg_id} در «{title}» پیدا نشد."}
 
+        found_text = extract_message_content(msg_obj)
         return {
             "ok": True,
             "chat_id": chat_id_str,
             "channel_name": str(title),
             "msg_id": int(msg_id),
             "link": clean_link,
-            "source_label": f"پیام #{msg_id} از «{title}» پیدا شد",
+            "source_label": f"محتوای پیام #{msg_id} از «{title}» دریافت شد",
             "text": found_text,
         }
     except Exception as e:
-        return {"ok": False, "msg": f"خطا در خواندن پیام: {e}"}
+        return {"ok": False, "msg": f"خطا در خواندن محتوای پیام: {e}"}
 
 
 async def inspect_remote_group_link(acc_key, link_raw):
     kind, val = parse_tg_invite_link(link_raw)
     if not kind or not val:
-        return {"ok": False, "msg": "لینک گروه یا کانال معتبر نیست."}
+        return {"ok": False, "msg": "لینک گروه یا کانال تلگرام معتبر نیست."}
 
     if not is_acc_ready(acc_key):
         acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
@@ -884,7 +954,7 @@ async def inspect_remote_group_link(acc_key, link_raw):
 
     try:
         if kind == "hash":
-            res = await asyncio.wait_for(c(functions.messages.CheckChatInviteRequest(hash=val)), timeout=7)
+            res = await asyncio.wait_for(c(functions.messages.CheckChatInviteRequest(hash=val)), timeout=8)
             chat_obj = getattr(res, "chat", None)
             title = getattr(res, "title", None) or getattr(chat_obj, "title", None) or "گروه خصوصی تلگرام"
             p_count = getattr(res, "participants_count", None) or getattr(chat_obj, "participants_count", 0)
@@ -900,7 +970,7 @@ async def inspect_remote_group_link(acc_key, link_raw):
                 "invite_val": val,
             }
         else:
-            entity = await asyncio.wait_for(c.get_entity(val), timeout=7)
+            entity = await asyncio.wait_for(c.get_entity(val), timeout=8)
             title = getattr(entity, "title", None) or getattr(entity, "first_name", None) or val
             is_broadcast = bool(getattr(entity, "broadcast", False))
             g_type = "کانال عمومی" if is_broadcast else "گروه عمومی"
@@ -1009,7 +1079,7 @@ async def execute_job_step(job, raw_target, pre_text=None):
             reply_msg_id = int(job.get("msg_id") or 0)
             if reply_msg_id <= 0:
                 raise ValueError("شناسه پیام برای ریپلای معتبر نیست.")
-            await asyncio.wait_for(c.send_message(dst_peer, payload, reply_to=reply_msg_id), timeout=4)
+            await asyncio.wait_for(c.send_message(dst_peer, payload, reply_to=reply_msg_id), timeout=5)
             add_log(job, f"REPLY OK -> {dst_peer} (#{reply_msg_id})")
             return
 
@@ -1017,16 +1087,16 @@ async def execute_job_step(job, raw_target, pre_text=None):
             src_peer = parse_tg_target(job.get("source_chat"))
             msg_id = int(job.get("msg_id") or 0)
             if src_peer != "" and msg_id > 0:
-                await asyncio.wait_for(c.forward_messages(dst_peer, msg_id, from_peer=src_peer), timeout=4)
+                await asyncio.wait_for(c.forward_messages(dst_peer, msg_id, from_peer=src_peer), timeout=5)
                 add_log(job, f"FWD OK -> {dst_peer} (#{msg_id})")
                 return
             if payload.strip():
-                await asyncio.wait_for(c.send_message(dst_peer, payload), timeout=4)
+                await asyncio.wait_for(c.send_message(dst_peer, payload), timeout=5)
                 add_log(job, f"FWD/MSG OK -> {dst_peer}")
                 return
             raise RuntimeError("اطلاعات فوروارد کامل نیست.")
 
-        await asyncio.wait_for(c.send_message(dst_peer, payload), timeout=4)
+        await asyncio.wait_for(c.send_message(dst_peer, payload), timeout=5)
         add_log(job, f"SEND OK -> {dst_peer}")
 
 
@@ -1188,21 +1258,30 @@ def health():
 @app.route("/api/send_phone")
 def api_send_phone():
     phone = (request.args.get("phone") or "").strip()
-    if phone:
-        state["auth_msg"] = f"در حال ارسال کد برای {phone}..."
-        schedule_bg(do_send_code(phone))
-    return jsonify({"ok": True, "auth_msg": state["auth_msg"], "active_acc_key": active_acc_key, "event_seq": event_seq})
+    if not phone:
+        return jsonify({"ok": False, "msg": "شماره تلفن را وارد کنید."})
+    res = run_async(do_send_code(phone), timeout=16)
+    if not isinstance(res, dict):
+        res = {"ok": False, "msg": "پاسخ نامعتبر از سرور"}
+    return jsonify({
+        **res,
+        "auth_msg": state["auth_msg"],
+        "active_acc_key": active_acc_key,
+        "event_seq": event_seq,
+    })
 
 
 @app.route("/api/verify_code")
 def api_verify_code():
     code = (request.args.get("code") or "").strip()
     password = (request.args.get("password") or "").strip()
-    if code or password:
-        state["auth_msg"] = "در حال تأیید کد روی سرور..."
-        schedule_bg(do_verify_code(code, password=password))
+    if not code and not password:
+        return jsonify({"ok": False, "msg": "کد یا رمز عبور را وارد کنید."})
+    res = run_async(do_verify_code(code, password=password), timeout=16)
+    if not isinstance(res, dict):
+        res = {"ok": False, "msg": "پاسخ نامعتبر از سرور"}
     return jsonify({
-        "ok": True,
+        **res,
         "auth_msg": state["auth_msg"],
         "need_2fa": state["need_2fa"],
         "active_acc_key": active_acc_key,
@@ -1277,13 +1356,8 @@ def api_fetch_msg():
     acc_key = resolve_acc_key(request.args.get("acc_key") or "")
     if not link:
         return jsonify({"ok": False, "msg": "لینک پیام تلگرام را وارد کنید."})
-    fut = run_async(read_tg_message_from_link(acc_key, link))
-    if fut:
-        try:
-            return jsonify(fut.result(timeout=7))
-        except Exception as e:
-            return jsonify({"ok": False, "msg": f"خطا: {e}"})
-    return jsonify({"ok": False, "msg": "حلقه سرور آماده نیست."})
+    res = run_async(read_tg_message_from_link(acc_key, link), timeout=12)
+    return jsonify(res)
 
 
 @app.route("/api/remote_inspect")
@@ -1292,13 +1366,8 @@ def api_remote_inspect():
     acc_key = resolve_acc_key(request.args.get("acc_key") or "")
     if not link:
         return jsonify({"ok": False, "msg": "لینک گروه یا کانال تلگرام را وارد کنید."})
-    fut = run_async(inspect_remote_group_link(acc_key, link))
-    if fut:
-        try:
-            return jsonify(fut.result(timeout=8))
-        except Exception as e:
-            return jsonify({"ok": False, "msg": f"خطا در بررسی لینک: {e}"})
-    return jsonify({"ok": False, "msg": "سرور آماده نیست."})
+    res = run_async(inspect_remote_group_link(acc_key, link), timeout=12)
+    return jsonify(res)
 
 
 @app.route("/api/remote_join_all")
@@ -1306,13 +1375,8 @@ def api_remote_join_all():
     link = (request.args.get("link") or "").strip()
     if not link:
         return jsonify({"ok": False, "msg": "ابتدا لینک گروه را وارد و تایید کنید."})
-    fut = run_async(remote_join_all_accounts(link))
-    if fut:
-        try:
-            return jsonify(fut.result(timeout=15))
-        except Exception as e:
-            return jsonify({"ok": False, "msg": f"خطا در عضویت گروهی: {e}"})
-    return jsonify({"ok": False, "msg": "سرور آماده نیست."})
+    res = run_async(remote_join_all_accounts(link), timeout=16)
+    return jsonify(res)
 
 
 @app.route("/api/add_job")
@@ -1322,8 +1386,9 @@ def api_add_job():
     if not is_acc_ready(acc_key):
         acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
         if acc_obj and acc_obj.get("session") and not acc_obj.get("kicked"):
-            schedule_bg(connect_single_account(acc_obj))
-        return jsonify({"ok": False, "msg": "اکانت انتخاب‌شده به سرور متصل نیست؛ کمی صبر کن و دوباره بزن."})
+            run_async(connect_single_account(acc_obj), timeout=10)
+        if not is_acc_ready(acc_key):
+            return jsonify({"ok": False, "msg": "اکانت انتخاب‌شده به تلگرام متصل نیست."})
 
     mode = (request.args.get("mode") or "spam").strip().lower()
     if mode not in ("spam", "forward", "reply"):
